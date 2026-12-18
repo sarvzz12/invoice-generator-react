@@ -1,839 +1,1434 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import {
+  Copy,
+  Download,
+  Eye,
+  FileText,
+  Pencil,
+  Plus,
+  Printer,
+  Save,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import Layout from "../components/Layout";
-import api from "../services/api";
-import jsPDF from "jspdf";
-import html2canvas from "html2canvas";
+import InvoicePreview from "../components/templates/InvoicePreview";
+import { INVOICE_TEMPLATES } from "../components/templates/templateMeta";
+import ConfirmDialog from "../components/ui/ConfirmDialog";
+import EmptyState from "../components/ui/EmptyState";
+import StatusBadge from "../components/ui/StatusBadge";
+import { useAuth } from "../contexts/AuthContext";
+import { useToast } from "../contexts/ToastContext";
+import {
+  createClient,
+  createInvoice,
+  deleteInvoice,
+  fetchBusinessSettings,
+  fetchClients,
+  fetchInvoices,
+  updateInvoice,
+  updateInvoiceStatus,
+} from "../services/invoiceService";
+import {
+  calculateInvoiceTotals,
+  calculateLineAmount,
+  CURRENCIES,
+  formatCurrency,
+  formatDateDisplay,
+  generateNextInvoiceNumber,
+  getEffectiveInvoiceStatus,
+  todayInputDate,
+  toInputDate,
+} from "../utils/invoiceCalculations";
+import { exportInvoiceToPdf } from "../utils/pdfExport";
+
+const EMPTY_ITEM = { description: "", quantity: 1, rate: 0 };
+
+function buildSenderFromSettings(settings, userEmail = "") {
+  return {
+    businessName: settings?.business_name || "",
+    email: settings?.email || userEmail || "",
+    phone: settings?.phone || "",
+    address: settings?.address || "",
+    taxId: settings?.tax_id || "",
+    website: settings?.website || "",
+  };
+}
+
+function buildClientSnapshot(client) {
+  if (!client) {
+    return {
+      companyName: "",
+      contactPerson: "",
+      email: "",
+      phone: "",
+      addressLine1: "",
+      city: "",
+      state: "",
+      country: "",
+    };
+  }
+  return {
+    companyName: client.company_name || "",
+    contactPerson: client.contact_person || "",
+    email: client.email || "",
+    phone: client.phone || "",
+    addressLine1: client.address_line1 || "",
+    city: client.city || "",
+    state: client.state || "",
+    country: client.country || "",
+  };
+}
 
 function Invoices() {
-  const [showPreview, setShowPreview] = useState(false);
-  const [invoiceId, setInvoiceId] = useState(null);
+  const { user } = useAuth();
+  const toast = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [businessInfo, setBusinessInfo] = useState({
-    name: "",
-    email: "",
-    phone: "",
-    address: "",
-  });
+  const [viewMode, setViewMode] = useState("list"); // "list" | "builder"
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
 
+  const [invoices, setInvoices] = useState([]);
+  const [clients, setClients] = useState([]);
+  const [settings, setSettings] = useState(null);
+
+  // List filters
+  const [searchQuery, setSearchQuery] = useState(searchParams.get("q") || "");
+  const [statusFilter, setStatusFilter] = useState("all");
+
+  // Modal preview & delete
+  const [modalInvoice, setModalInvoice] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+
+  // Offscreen PDF target for downloading directly from table rows
+  const [pdfRenderInvoice, setPdfRenderInvoice] = useState(null);
+  const offscreenPdfRef = useRef(null);
+  const builderPreviewRef = useRef(null);
+
+  // Builder form state
+  const [editingId, setEditingId] = useState(null);
   const [invoiceNumber, setInvoiceNumber] = useState("");
-  const [invoiceDate, setInvoiceDate] = useState("2026-04-13");
-  const [dueDate, setDueDate] = useState("2026-04-20");
+  const [status, setStatus] = useState("draft");
+  const [template, setTemplate] = useState("classic");
+  const [invoiceDate, setInvoiceDate] = useState(todayInputDate(0));
+  const [dueDate, setDueDate] = useState(todayInputDate(14));
   const [currency, setCurrency] = useState("INR");
+  const [discountType, setDiscountType] = useState("percentage");
+  const [discountValue, setDiscountValue] = useState(0);
   const [taxRate, setTaxRate] = useState(18);
   const [notes, setNotes] = useState(
     "Thank you for your business! Payment is due within 30 days."
   );
+  const [paymentInstructions, setPaymentInstructions] = useState("");
+  const [sender, setSender] = useState(buildSenderFromSettings(null));
+  const [selectedClientId, setSelectedClientId] = useState("");
+  const [clientSnapshot, setClientSnapshot] = useState(buildClientSnapshot(null));
+  const [items, setItems] = useState([{ ...EMPTY_ITEM }]);
 
-  const [items, setItems] = useState([
-  { description: "", quantity: 1, rate: 0 }
-]);
-  const [clients, setClients] = useState([]);
-  const [selectedClient, setSelectedClient] = useState("");
-  const [invoices, setInvoices] = useState([]);
-
-  const generateInvoiceNumber = (list = []) => {
-    const year = new Date().getFullYear();
-    const count = (Array.isArray(list) ? list.length : 0) + 1;
-    return `INV-${year}-${String(count).padStart(3, "0")}`;
-  };
-
-  const fetchData = async () => {
+  const loadAll = useCallback(async () => {
+    if (!user?.id) return;
+    setLoading(true);
     try {
-      const [clientsRes, invoicesRes] = await Promise.all([
-        api.get("/clients"),
-        api.get("/invoices"),
+      const [invList, clientList, bizSettings] = await Promise.all([
+        fetchInvoices(user.id),
+        fetchClients(user.id),
+        fetchBusinessSettings(user.id),
       ]);
-
-      setClients(clientsRes.data || []);
-      setInvoices(invoicesRes.data || []);
-    } catch (error) {
-      console.error("Failed to fetch invoice data:", error);
+      setInvoices(invList);
+      setClients(clientList);
+      setSettings(bizSettings);
+      return { invList, clientList, bizSettings };
+    } catch (err) {
+      toast.error(err?.message || "Failed to load invoices.");
+      return null;
+    } finally {
+      setLoading(false);
     }
-  };
+  }, [user?.id, toast]);
 
-  useEffect(() => {
-    fetchData();
+  const initNewInvoiceForm = useCallback(
+    (invList, bizSettings, clientList, preselectClientId = "") => {
+      setEditingId(null);
+      setInvoiceNumber(generateNextInvoiceNumber(invList));
+      setStatus("draft");
+      setTemplate(bizSettings?.default_template || "classic");
+      setInvoiceDate(todayInputDate(0));
+      setDueDate(todayInputDate(14));
+      setCurrency(bizSettings?.default_currency || "INR");
+      setDiscountType("percentage");
+      setDiscountValue(0);
+      setTaxRate(Number(bizSettings?.default_tax_rate ?? 18));
+      setNotes(
+        bizSettings?.default_notes ||
+          "Thank you for your business! Payment is due within 30 days."
+      );
+      setPaymentInstructions(bizSettings?.default_payment_instructions || "");
+      setSender(buildSenderFromSettings(bizSettings, user?.email));
+      setItems([{ ...EMPTY_ITEM }]);
 
-    const savedBusiness = localStorage.getItem("business");
-    const savedPrefs = localStorage.getItem("preferences");
-
-    if (savedBusiness) {
-      try {
-        setBusinessInfo(JSON.parse(savedBusiness));
-      } catch (error) {
-        console.error("Invalid business data:", error);
+      if (preselectClientId) {
+        const match = (clientList || []).find((c) => c.id === preselectClientId);
+        setSelectedClientId(match ? match.id : "");
+        setClientSnapshot(buildClientSnapshot(match));
+      } else {
+        setSelectedClientId("");
+        setClientSnapshot(buildClientSnapshot(null));
       }
-    }
-
-    if (savedPrefs) {
-      try {
-        const parsedPrefs = JSON.parse(savedPrefs);
-        setCurrency(parsedPrefs.currency || "INR");
-        setTaxRate(Number(parsedPrefs.taxRate || 18));
-        setNotes(
-          parsedPrefs.notes ||
-            "Thank you for your business! Payment is due within 30 days."
-        );
-      } catch (error) {
-        console.error("Invalid preferences data:", error);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!invoiceId) {
-      setInvoiceNumber(generateInvoiceNumber(invoices));
-    }
-  }, [invoices, invoiceId]);
-
-  const selectedClientData = clients.find(
-    (client) => client._id === selectedClient
+    },
+    [user?.email]
   );
 
-  const subtotal = useMemo(() => {
-    return items.reduce((sum, item) => {
-      const quantity = Number(item.quantity || 0);
-      const rate = Number(item.rate || 0);
-      return sum + quantity * rate;
-    }, 0);
-  }, [items]);
+  const loadInvoiceIntoBuilder = useCallback((inv) => {
+    setEditingId(inv.id);
+    setInvoiceNumber(inv.invoice_number || "");
+    setStatus(inv.status || "draft");
+    setTemplate(inv.template || "classic");
+    setInvoiceDate(toInputDate(inv.invoice_date) || todayInputDate(0));
+    setDueDate(toInputDate(inv.due_date) || todayInputDate(14));
+    setCurrency(inv.currency || "INR");
+    setDiscountType(inv.discount_type || "percentage");
+    setDiscountValue(Number(inv.discount_value || 0));
+    setTaxRate(Number(inv.tax_rate || 0));
+    setNotes(inv.notes || "");
+    setPaymentInstructions(inv.payment_instructions || "");
+    setSender({
+      businessName: inv.sender?.businessName || "",
+      email: inv.sender?.email || "",
+      phone: inv.sender?.phone || "",
+      address: inv.sender?.address || inv.sender?.addressLine1 || "",
+      taxId: inv.sender?.taxId || "",
+      website: inv.sender?.website || "",
+    });
+    setSelectedClientId(inv.client_id || "");
+    setClientSnapshot({
+      companyName: inv.client_snapshot?.companyName || "",
+      contactPerson: inv.client_snapshot?.contactPerson || "",
+      email: inv.client_snapshot?.email || "",
+      phone: inv.client_snapshot?.phone || "",
+      addressLine1: inv.client_snapshot?.addressLine1 || "",
+      city: inv.client_snapshot?.city || "",
+      state: inv.client_snapshot?.state || "",
+      country: inv.client_snapshot?.country || "",
+    });
+    setItems(
+      Array.isArray(inv.items) && inv.items.length > 0
+        ? inv.items.map((item) => ({
+            description: item.description || "",
+            quantity: Number(item.quantity ?? 1),
+            rate: Number(item.rate ?? 0),
+          }))
+        : [{ ...EMPTY_ITEM }]
+    );
+    setViewMode("builder");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
 
-  const taxAmount = useMemo(() => {
-    return (subtotal * Number(taxRate || 0)) / 100;
-  }, [subtotal, taxRate]);
+  const hasLoadedRef = useRef(false);
 
-  const total = useMemo(() => subtotal + taxAmount, [subtotal, taxAmount]);
+  useEffect(() => {
+    let active = true;
+    hasLoadedRef.current = false;
 
-  const formatCurrency = (value) => {
-    const symbols = {
-      INR: "₹",
-      USD: "$",
-      EUR: "€",
+    const bootstrap = async () => {
+      const result = await loadAll();
+      if (!active || !result) return;
+      hasLoadedRef.current = true;
+
+      const mode = searchParams.get("mode");
+      const editParam = searchParams.get("edit");
+      const clientParam = searchParams.get("client");
+      const queryParam = searchParams.get("q");
+
+      if (queryParam) {
+        setSearchQuery(queryParam);
+      }
+
+      if (editParam) {
+        const target = result.invList.find((inv) => inv.id === editParam);
+        if (target) {
+          loadInvoiceIntoBuilder(target);
+          return;
+        }
+      }
+
+      if (mode === "new") {
+        initNewInvoiceForm(
+          result.invList,
+          result.bizSettings,
+          result.clientList,
+          clientParam || ""
+        );
+        setViewMode("builder");
+      } else {
+        initNewInvoiceForm(result.invList, result.bizSettings, result.clientList);
+        setViewMode("list");
+      }
     };
-    return `${symbols[currency] || "₹"}${Number(value || 0).toFixed(2)}`;
-  };
 
-  const numberToWords = (amount) => {
-    const ones = [
-      "",
-      "one",
-      "two",
-      "three",
-      "four",
-      "five",
-      "six",
-      "seven",
-      "eight",
-      "nine",
-      "ten",
-      "eleven",
-      "twelve",
-      "thirteen",
-      "fourteen",
-      "fifteen",
-      "sixteen",
-      "seventeen",
-      "eighteen",
-      "nineteen",
-    ];
-    const tens = [
-      "",
-      "",
-      "twenty",
-      "thirty",
-      "forty",
-      "fifty",
-      "sixty",
-      "seventy",
-      "eighty",
-      "ninety",
-    ];
-
-    const convert = (num) => {
-      if (num < 20) return ones[num];
-      if (num < 100) {
-        return `${tens[Math.floor(num / 10)]} ${ones[num % 10]}`.trim();
-      }
-      if (num < 1000) {
-        return `${ones[Math.floor(num / 100)]} hundred ${convert(
-          num % 100
-        )}`.trim();
-      }
-      if (num < 100000) {
-        return `${convert(Math.floor(num / 1000))} thousand ${convert(
-          num % 1000
-        )}`.trim();
-      }
-      if (num < 10000000) {
-        return `${convert(Math.floor(num / 100000))} lakh ${convert(
-          num % 100000
-        )}`.trim();
-      }
-      return String(num);
+    bootstrap();
+    return () => {
+      active = false;
     };
+    // Run initial fetch per user session; searchParams navigation is handled below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
 
-    const rupees = Math.floor(Number(amount || 0));
-    const paise = Math.round((Number(amount || 0) - rupees) * 100);
+  const searchKey = searchParams.toString();
+  useEffect(() => {
+    if (!hasLoadedRef.current) return;
+    const params = new URLSearchParams(searchKey);
+    const mode = params.get("mode");
+    const editParam = params.get("edit");
+    const clientParam = params.get("client");
+    const queryParam = params.get("q");
 
-    let text = `${convert(rupees)} rupees`;
-    if (paise > 0) {
-      text += ` and ${convert(paise)} paise`;
+    if (queryParam !== null) {
+      setSearchQuery(queryParam);
     }
 
-    return text.charAt(0).toUpperCase() + text.slice(1) + ".";
+    if (editParam) {
+      const target = invoices.find((inv) => inv.id === editParam);
+      if (target) {
+        loadInvoiceIntoBuilder(target);
+        return;
+      }
+    }
+
+    if (mode === "new") {
+      initNewInvoiceForm(invoices, settings, clients, clientParam || "");
+      setViewMode("builder");
+    } else if (!editParam && !mode) {
+      setViewMode("list");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchKey]);
+
+  // Live accurate totals
+  const totals = useMemo(
+    () =>
+      calculateInvoiceTotals(items, {
+        discountType,
+        discountValue,
+        taxRate,
+      }),
+    [items, discountType, discountValue, taxRate]
+  );
+
+  // Live preview object (template switching never mutates/loses entered data)
+  const liveInvoiceData = useMemo(
+    () => ({
+      invoiceNumber: invoiceNumber || "INV-DRAFT",
+      status,
+      template,
+      invoiceDate,
+      dueDate,
+      currency,
+      sender,
+      client: clientSnapshot,
+      items: totals.items,
+      subtotal: totals.subtotal,
+      discountType,
+      discountValue,
+      discountAmount: totals.discountAmount,
+      taxRate,
+      taxAmount: totals.taxAmount,
+      total: totals.total,
+      notes,
+      paymentInstructions,
+    }),
+    [
+      invoiceNumber,
+      status,
+      template,
+      invoiceDate,
+      dueDate,
+      currency,
+      sender,
+      clientSnapshot,
+      totals,
+      discountType,
+      discountValue,
+      taxRate,
+      notes,
+      paymentInstructions,
+    ]
+  );
+
+  const handleSelectSavedClient = (clientId) => {
+    setSelectedClientId(clientId);
+    if (!clientId) return;
+    const match = clients.find((c) => c.id === clientId);
+    if (match) {
+      setClientSnapshot(buildClientSnapshot(match));
+    }
+  };
+
+  const handleSaveManualClient = async () => {
+    if (!clientSnapshot.companyName.trim() || !clientSnapshot.email.trim()) {
+      toast.error("Enter client company name and email before saving.");
+      return;
+    }
+    try {
+      const created = await createClient(user.id, {
+        company_name: clientSnapshot.companyName,
+        contact_person: clientSnapshot.contactPerson,
+        email: clientSnapshot.email,
+        phone: clientSnapshot.phone,
+        address_line1: clientSnapshot.addressLine1,
+        city: clientSnapshot.city,
+        state: clientSnapshot.state,
+        country: clientSnapshot.country,
+        notes: "",
+      });
+      setClients((prev) => [created, ...prev]);
+      setSelectedClientId(created.id);
+      toast.success(`Saved ${created.company_name} to your clients.`);
+    } catch (err) {
+      toast.error(err?.message || "Failed to save client.");
+    }
   };
 
   const handleItemChange = (index, field, value) => {
     setItems((prev) =>
-      prev.map((item, i) =>
-        i === index
-          ? {
-              ...item,
-              [field]: field === "description" ? value : Number(value),
-            }
-          : item
-      )
+      prev.map((item, i) => {
+        if (i !== index) return item;
+        if (field === "description") return { ...item, description: value };
+        const numeric = value === "" ? "" : Math.max(0, Number(value));
+        return { ...item, [field]: numeric };
+      })
     );
   };
 
   const addItem = () => {
-    setItems((prev) => [
-      ...prev,
-      { description: "", quantity: 1, rate: 0 },
-    ]);
+    setItems((prev) => [...prev, { ...EMPTY_ITEM }]);
   };
 
   const removeItem = (index) => {
-    setItems((prev) => prev.filter((_, i) => i !== index));
+    setItems((prev) => {
+      if (prev.length === 1) return [{ ...EMPTY_ITEM }];
+      return prev.filter((_, i) => i !== index);
+    });
   };
 
-  const resetForm = () => {
-    setInvoiceId(null);
-    setInvoiceNumber(generateInvoiceNumber(invoices));
-    setInvoiceDate("2026-04-13");
-    setDueDate("2026-04-20");
-    setCurrency("INR");
-    setTaxRate(18);
-    setNotes("Thank you for your business! Payment is due within 30 days.");
-    setItems([]);
-    setSelectedClient("");
-  };
+  const handleSaveInvoice = async (overrideStatus) => {
+    if (!invoiceNumber.trim()) {
+      toast.error("Please enter an invoice number.");
+      return;
+    }
+    if (!clientSnapshot.companyName.trim()) {
+      toast.error("Please select a client or enter a client name.");
+      return;
+    }
+    if (items.length === 0 || items.every((it) => !it.description.trim())) {
+      toast.error("Please add at least one line item description.");
+      return;
+    }
 
-  const handleCreateOrUpdateInvoice = async () => {
+    const nextStatus = overrideStatus || status;
+    setSaving(true);
     try {
-      if (!selectedClient) {
-        alert("Please select a client");
-        return;
-      }
-
-      if (items.length === 0) {
-        alert("Please add at least one item");
-        return;
-      }
-
       const payload = {
-        clientId: selectedClient,
-        invoiceNumber,
-        status: "draft",
-        sender: {
-          businessName: businessInfo.name || "Your Business",
-          email: businessInfo.email || "",
-          phone: businessInfo.phone || "",
-          addressLine1: businessInfo.address || "",
-          city: "",
-          state: "",
-          country: "",
-          logoUrl: "",
-        },
-        invoiceDate,
-        dueDate,
+        client_id: selectedClientId || null,
+        invoice_number: invoiceNumber.trim(),
+        status: nextStatus,
+        template,
+        sender,
+        client_snapshot: clientSnapshot,
+        invoice_date: invoiceDate || todayInputDate(0),
+        due_date: dueDate || todayInputDate(14),
         currency,
-        taxRate,
-        items,
+        discount_type: discountType,
+        discount_value: Number(discountValue || 0),
+        discount_amount: totals.discountAmount,
+        tax_rate: Number(taxRate || 0),
+        items: totals.items,
+        subtotal: totals.subtotal,
+        tax_amount: totals.taxAmount,
+        total: totals.total,
         notes,
+        payment_instructions: paymentInstructions,
       };
 
-      let res;
-      if (invoiceId) {
-        res = await api.put(`/invoices/${invoiceId}`, payload);
-        alert("Invoice updated successfully");
+      let saved;
+      if (editingId) {
+        saved = await updateInvoice(user.id, editingId, payload);
+        toast.success(`Invoice ${saved.invoice_number} updated.`);
       } else {
-        res = await api.post("/invoices", payload);
-        alert("Invoice created successfully");
+        saved = await createInvoice(user.id, payload);
+        setEditingId(saved.id);
+        toast.success(`Invoice ${saved.invoice_number} saved.`);
       }
-
-      setInvoiceId(res.data._id);
-      await fetchData();
-    } catch (error) {
-      console.error("Failed to save invoice:", error);
-      alert(error.response?.data?.message || "Error saving invoice");
+      setStatus(saved.status);
+      await loadAll();
+    } catch (err) {
+      toast.error(err?.message || "Failed to save invoice.");
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleEditInvoice = (inv) => {
-    setInvoiceId(inv._id);
-    setInvoiceNumber(inv.invoiceNumber || "");
-    setInvoiceDate(
-      inv.invoiceDate
-        ? new Date(inv.invoiceDate).toISOString().split("T")[0]
-        : ""
-    );
-    setDueDate(
-      inv.dueDate ? new Date(inv.dueDate).toISOString().split("T")[0] : ""
-    );
-    setCurrency(inv.currency || "INR");
-    setTaxRate(Number(inv.taxRate || 0));
-    setNotes(inv.notes || "");
-    setSelectedClient(inv.clientId?._id || inv.clientId || "");
-    setItems(
-      Array.isArray(inv.items)
-        ? inv.items.map((item) => ({
-            description: item.description || "",
-            quantity: Number(item.quantity || 0),
-            rate: Number(item.rate || 0),
-          }))
-        : []
-    );
-
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  };
-
-  const handleDeleteInvoice = async (id) => {
+  const handleDuplicate = async (inv) => {
     try {
-      const confirmDelete = window.confirm("Delete this invoice?");
-      if (!confirmDelete) return;
-
-      await api.delete(`/invoices/${id}`);
-      alert("Invoice deleted successfully");
-      await fetchData();
-
-      if (invoiceId === id) {
-        resetForm();
-      }
-    } catch (error) {
-      console.error("Failed to delete invoice:", error);
-      alert(error.response?.data?.message || "Delete failed");
-    }
-  };
-
-  const handleSendInvoice = async () => {
-    try {
-      if (!invoiceId) {
-        alert("Please save or update invoice first");
-        return;
-      }
-
-      const res = await api.post(`/invoices/${invoiceId}/send`);
-      alert(res.data.message || "Invoice sent successfully");
-    } catch (error) {
-      console.error("Send invoice error:", error);
-      alert(error.response?.data?.message || "Failed to send invoice");
-    }
-  };
-
-  const handleMarkPaid = async (inv) => {
-    try {
-      await api.put(`/invoices/${inv._id}`, {
-        clientId: inv.clientId?._id || inv.clientId,
-        invoiceNumber: inv.invoiceNumber,
-        status: "paid",
-        sender: inv.sender,
-        invoiceDate: inv.invoiceDate,
-        dueDate: inv.dueDate,
-        currency: inv.currency,
-        taxRate: inv.taxRate,
-        items: (inv.items || []).map((item) => ({
-          description: item.description,
-          quantity: item.quantity,
-          rate: item.rate,
-        })),
-        notes: inv.notes,
+      const nextNum = generateNextInvoiceNumber(invoices);
+      const duplicated = await createInvoice(user.id, {
+        client_id: inv.client_id || null,
+        invoice_number: nextNum,
+        status: "draft",
+        template: inv.template || "classic",
+        sender: inv.sender || {},
+        client_snapshot: inv.client_snapshot || {},
+        invoice_date: todayInputDate(0),
+        due_date: todayInputDate(14),
+        currency: inv.currency || "INR",
+        discount_type: inv.discount_type || "percentage",
+        discount_value: Number(inv.discount_value || 0),
+        discount_amount: Number(inv.discount_amount || 0),
+        tax_rate: Number(inv.tax_rate || 0),
+        items: inv.items || [],
+        subtotal: Number(inv.subtotal || 0),
+        tax_amount: Number(inv.tax_amount || 0),
+        total: Number(inv.total || 0),
+        notes: inv.notes || "",
+        payment_instructions: inv.payment_instructions || "",
       });
-
-      alert("Invoice marked as paid");
-      await fetchData();
-    } catch (error) {
-      console.error("Failed to update status:", error);
-      alert(error.response?.data?.message || "Status update failed");
+      toast.success(`Duplicated as ${duplicated.invoice_number}.`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err?.message || "Failed to duplicate invoice.");
     }
   };
 
-  const renderInvoiceTemplate = () => (
-    <div className="invoice-template-preview">
-      <div className="template-top-bar" />
+  const handleInlineStatusChange = async (inv, newStatus) => {
+    try {
+      await updateInvoiceStatus(user.id, inv.id, newStatus);
+      setInvoices((prev) =>
+        prev.map((row) =>
+          row.id === inv.id ? { ...row, status: newStatus } : row
+        )
+      );
+      toast.success(`Status updated to ${newStatus}.`);
+    } catch (err) {
+      toast.error(err?.message || "Failed to update status.");
+    }
+  };
 
-      <div className="template-header">
-        <div className="template-brand-block">
-          <div className="template-logo-grid">
-            <span />
-            <span />
-            <span />
-            <span />
-          </div>
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await deleteInvoice(user.id, deleteTarget.id);
+      toast.success(`Deleted ${deleteTarget.invoice_number}.`);
+      if (editingId === deleteTarget.id) {
+        initNewInvoiceForm(invoices, settings, clients);
+      }
+      setDeleteTarget(null);
+      await loadAll();
+    } catch (err) {
+      toast.error(err?.message || "Failed to delete invoice.");
+    } finally {
+      setDeleting(false);
+    }
+  };
 
-          <div>
-            <h2>{businessInfo.name || "Your Company"}</h2>
-            <p>{businessInfo.email || ""}</p>
-            <p>{businessInfo.phone || ""}</p>
-            <p>{businessInfo.address || ""}</p>
-          </div>
-        </div>
+  const handleDownloadBuilderPdf = async () => {
+    setExportingPdf(true);
+    try {
+      await exportInvoiceToPdf(
+        builderPreviewRef.current?.querySelector(".invoice-paper-sheet"),
+        `${invoiceNumber || "invoice"}.pdf`
+      );
+      toast.success("PDF downloaded.");
+    } catch (err) {
+      toast.error(err?.message || "Failed to generate PDF.");
+    } finally {
+      setExportingPdf(false);
+    }
+  };
 
-        <div className="template-right">
-          <h1>INVOICE</h1>
-          <p>#{invoiceNumber}</p>
-        </div>
-      </div>
+  const handleDownloadRowPdf = async (inv) => {
+    const mapped = {
+      invoiceNumber: inv.invoice_number,
+      status: getEffectiveInvoiceStatus(inv),
+      template: inv.template || "classic",
+      invoiceDate: inv.invoice_date,
+      dueDate: inv.due_date,
+      currency: inv.currency || "INR",
+      sender: inv.sender || {},
+      client: inv.client_snapshot || {},
+      items: inv.items || [],
+      subtotal: inv.subtotal,
+      discountType: inv.discount_type || "percentage",
+      discountValue: inv.discount_value || 0,
+      discountAmount: inv.discount_amount || 0,
+      taxRate: inv.tax_rate || 0,
+      taxAmount: inv.tax_amount || 0,
+      total: inv.total,
+      notes: inv.notes || "",
+      paymentInstructions: inv.payment_instructions || "",
+    };
 
-      <div className="template-divider" />
+    setPdfRenderInvoice(mapped);
+    setExportingPdf(true);
 
-      <div className="template-meta">
+    // Wait a tick for the offscreen template to render with the selected invoice
+    setTimeout(async () => {
+      try {
+        await exportInvoiceToPdf(
+          offscreenPdfRef.current?.querySelector(".invoice-paper-sheet"),
+          `${inv.invoice_number || "invoice"}.pdf`
+        );
+        toast.success(`Downloaded ${inv.invoice_number}.pdf`);
+      } catch (err) {
+        toast.error(err?.message || "Failed to download PDF.");
+      } finally {
+        setExportingPdf(false);
+        setPdfRenderInvoice(null);
+      }
+    }, 80);
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  const startNewInvoice = () => {
+    initNewInvoiceForm(invoices, settings, clients);
+    setSearchParams({});
+    setViewMode("builder");
+  };
+
+  const filteredInvoices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return invoices.filter((inv) => {
+      const effective = getEffectiveInvoiceStatus(inv);
+      if (statusFilter !== "all" && effective !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(inv.invoice_number || "").toLowerCase().includes(q) ||
+        String(inv.client_snapshot?.companyName || "").toLowerCase().includes(q) ||
+        String(inv.client_snapshot?.email || "").toLowerCase().includes(q)
+      );
+    });
+  }, [invoices, searchQuery, statusFilter]);
+
+  const toPreviewPayload = (inv) => ({
+    invoiceNumber: inv.invoice_number,
+    status: getEffectiveInvoiceStatus(inv),
+    template: inv.template || "classic",
+    invoiceDate: inv.invoice_date,
+    dueDate: inv.due_date,
+    currency: inv.currency || "INR",
+    sender: inv.sender || {},
+    client: inv.client_snapshot || {},
+    items: inv.items || [],
+    subtotal: inv.subtotal,
+    discountType: inv.discount_type || "percentage",
+    discountValue: inv.discount_value || 0,
+    discountAmount: inv.discount_amount || 0,
+    taxRate: inv.tax_rate || 0,
+    taxAmount: inv.tax_amount || 0,
+    total: inv.total,
+    notes: inv.notes || "",
+    paymentInstructions: inv.payment_instructions || "",
+  });
+
+  return (
+    <Layout
+      searchValue={searchQuery}
+      onSearchChange={setSearchQuery}
+      searchPlaceholder="Search invoice # or client…"
+    >
+      <div className="page-header no-print">
         <div>
-          <p className="template-label">BILL TO</p>
-          <h3>{selectedClientData?.companyName || "CLIENT NAME"}</h3>
-          <h3>{selectedClientData?.contactPerson || ""}</h3>
-          <p>
-            <strong>Project:</strong> {items[0]?.description || "Service"}
+          <h1 className="page-title">
+            {viewMode === "builder"
+              ? editingId
+                ? `Edit ${invoiceNumber}`
+                : "Create Invoice"
+              : "Invoices"}
+          </h1>
+          <p className="page-subtitle">
+            {viewMode === "builder"
+              ? "Customize details, switch templates live, and export to A4 PDF."
+              : "Create, filter, duplicate, and track all your invoices."}
           </p>
         </div>
 
-        <div className="template-date-block">
-          <p className="template-label">INVOICE DATE</p>
-          <h3>{invoiceDate}</h3>
+        <div className="page-header-actions">
+          <div className="segmented-control" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "list"}
+              className={`segmented-btn ${viewMode === "list" ? "is-active" : ""}`}
+              onClick={() => setViewMode("list")}
+            >
+              All Invoices ({invoices.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "builder"}
+              className={`segmented-btn ${viewMode === "builder" ? "is-active" : ""}`}
+              onClick={() => setViewMode("builder")}
+            >
+              {editingId ? "Editor" : "New Invoice"}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={startNewInvoice}
+          >
+            <Plus size={16} />
+            <span>New Invoice</span>
+          </button>
         </div>
       </div>
 
-      <div className="template-table-header">
-        <span>S.No.</span>
-        <span>Description of Service</span>
-        <span>Amount (₹)</span>
-      </div>
-
-      {items.map((item, index) => (
-        <div className="template-table-row" key={index}>
-          <span>{index + 1}.</span>
-          <span>{item.description || "Service"}</span>
-          <span>
-            {Number(
-              Number(item.quantity || 0) * Number(item.rate || 0)
-            ).toFixed(2)}
-          </span>
-        </div>
-      ))}
-
-      <div className="template-empty-row" />
-      <div className="template-empty-row" />
-
-      <div className="template-total-bar">
-        <span>TOTAL</span>
-        <span>{Number(total || 0).toFixed(2)}</span>
-      </div>
-
-      <div className="template-words-row">
-        <span className="template-words-label">Amount in words:</span>
-        <span className="template-words-text">{numberToWords(total)}</span>
-      </div>
-
-      <div className="template-bottom">
-        <div className="template-payment-box">
-          <h4>PAYMENT DETAILS</h4>
-          <div className="template-paid-text">PAID</div>
-        </div>
-
-        <div className="template-signatory">
-          <p>AUTHORIZED SIGNATORY</p>
-          <div className="template-sign-line" />
-          <strong>({businessInfo.name || "Your Company"})</strong>
-        </div>
-      </div>
-
-      <div className="template-footer">
-        Thank you for your business! For queries:{" "}
-        {businessInfo.email || ""}
-      </div>
-
-      <div className="template-bottom-bar" />
-    </div>
-  );
-
-  const handleDownloadPDF = async () => {
-    try {
-      const element = document.querySelector("#invoice-pdf-template");
-
-      if (!element) {
-        alert("Invoice preview not found");
-        return;
-      }
-
-      const canvas = await html2canvas(element, {
-        scale: 2,
-        useCORS: true,
-        backgroundColor: "#ffffff",
-      });
-
-      const imgData = canvas.toDataURL("image/png");
-
-      const pdf = new jsPDF("p", "mm", "a4");
-      const pdfWidth = 210;
-      const pdfHeight = 297;
-      const imgWidth = pdfWidth;
-      const imgHeight = (canvas.height * imgWidth) / canvas.width;
-      const finalHeight = Math.min(imgHeight, pdfHeight - 4);
-
-      pdf.addImage(imgData, "PNG", 0, 0, imgWidth, finalHeight);
-      pdf.save(`${invoiceNumber}.pdf`);
-    } catch (error) {
-      console.error("PDF generation failed:", error);
-      alert("Failed to download PDF");
-    }
-  };
-
-  return (
-    <Layout>
-      <div className="invoice-page">
-        <div className="invoice-main">
-          <div className="invoice-card">
-            <div className="invoice-header">
-              <div>
-                <h1 className="invoice-title">
-                  {invoiceId
-                    ? `Edit Invoice: ${invoiceNumber}`
-                    : `Invoice: ${invoiceNumber}`}
-                </h1>
-                <span className="status-badge">
-                  {invoiceId ? "Editing" : "Draft"}
-                </span>
-              </div>
-            </div>
-
-            <div className="invoice-top-grid">
-              <div className="info-box">
-                <p className="label">From</p>
-                <h3>{businessInfo.name || "Your Business"}</h3>
-                <p>{businessInfo.address || ""}</p>
-                <p>{businessInfo.email || ""}</p>
-                <p>{businessInfo.phone || ""}</p>
-              </div>
-
-              <div className="info-box">
-                <p className="label">Bill To</p>
-                {selectedClient ? (
-                  <>
-                    <h3>{selectedClientData?.companyName || "Selected Client"}</h3>
-                    <p>{selectedClientData?.contactPerson || ""}</p>
-                    <p>{selectedClientData?.email || ""}</p>
-                    <p>{selectedClientData?.phone || ""}</p>
-                    <p>{selectedClientData?.addressLine1 || ""}</p>
-                  </>
-                ) : (
-                  <p>Select a client below</p>
-                )}
-              </div>
-            </div>
-
-            <div className="invoice-meta-grid">
-              <div className="field-group">
-                <label>Invoice Number</label>
-                <input
-                  type="text"
-                  value={invoiceNumber}
-                  onChange={(e) => setInvoiceNumber(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label>Invoice Date</label>
-                <input
-                  type="date"
-                  value={invoiceDate}
-                  onChange={(e) => setInvoiceDate(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label>Due Date</label>
-                <input
-                  type="date"
-                  value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label>Select Client</label>
-                <select
-                  value={selectedClient}
-                  onChange={(e) => setSelectedClient(e.target.value)}
+      {viewMode === "list" ? (
+        <div className="card no-print">
+          <div className="toolbar-row">
+            <div className="filter-tabs" role="group" aria-label="Filter by status">
+              {[
+                { key: "all", label: "All" },
+                { key: "draft", label: "Draft" },
+                { key: "sent", label: "Pending" },
+                { key: "paid", label: "Paid" },
+                { key: "overdue", label: "Overdue" },
+              ].map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  className={`filter-tab ${
+                    statusFilter === tab.key ? "is-active" : ""
+                  }`}
+                  onClick={() => setStatusFilter(tab.key)}
                 >
-                  <option value="">-- Select Client --</option>
-                  {clients.map((client) => (
-                    <option key={client._id} value={client._id}>
-                      {client.companyName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="items-section">
-              <div className="table-head">
-                <h3>Line Items</h3>
-                <button className="light-btn" type="button" onClick={addItem}>
-                  + Add Item
+                  {tab.label}
                 </button>
-              </div>
-
-              <div className="items-table">
-                <div className="items-row items-header-row">
-                  <div>Description</div>
-                  <div>Qty</div>
-                  <div>Rate</div>
-                  <div>Amount</div>
-                </div>
-
-                {items.map((item, index) => {
-                  const amount =
-                    Number(item.quantity || 0) * Number(item.rate || 0);
-
-                  return (
-                    <div className="items-row" key={index}>
-                      <input
-                        type="text"
-                        value={item.description}
-                        onChange={(e) =>
-                          handleItemChange(index, "description", e.target.value)
-                        }
-                      />
-
-                      <input
-                        type="number"
-                        value={item.quantity}
-                        onChange={(e) =>
-                          handleItemChange(index, "quantity", e.target.value)
-                        }
-                      />
-
-                      <input
-                        type="number"
-                        value={item.rate}
-                        onChange={(e) =>
-                          handleItemChange(index, "rate", e.target.value)
-                        }
-                      />
-
-                      <div className="amount-cell-wrap">
-                        <input
-                          type="text"
-                          value={formatCurrency(amount)}
-                          readOnly
-                        />
-                        <button
-                          type="button"
-                          className="remove-btn"
-                          onClick={() => removeItem(index)}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {items.length === 0 && (
-                  <p style={{ padding: "16px 0" }}>No items added yet</p>
-                )}
-              </div>
+              ))}
             </div>
 
-            <div className="bottom-section">
-              <div className="notes-box">
-                <label>Notes</label>
-                <textarea
-                  rows="5"
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                />
-              </div>
-
-              <div className="summary-box">
-                <div className="summary-row">
-                  <span>Subtotal</span>
-                  <strong>{formatCurrency(subtotal)}</strong>
-                </div>
-
-                <div className="summary-row">
-                  <span>Tax ({taxRate}%)</span>
-                  <strong>{formatCurrency(taxAmount)}</strong>
-                </div>
-
-                <div className="summary-row total-row">
-                  <span>Total</span>
-                  <strong>{formatCurrency(total)}</strong>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="dashboard-card invoice-list-card">
-            <h3 className="section-title">All Invoices</h3>
-
-            {invoices.length === 0 ? (
-              <p className="empty-text">No invoices yet</p>
-            ) : (
-              <div className="simple-table">
-                <div className="simple-table-head invoice-table-grid">
-                  <div>Invoice</div>
-                  <div>Client</div>
-                  <div>Status</div>
-                  <div>Amount</div>
-                  <div>Actions</div>
-                </div>
-
-                {invoices.map((inv) => (
-                  <div
-                    className="simple-table-row invoice-table-grid"
-                    key={inv._id}
-                  >
-                    <div>{inv.invoiceNumber}</div>
-                    <div>{inv.clientSnapshot?.companyName || "Client"}</div>
-                    <div>
-                      <span className={`mini-badge ${inv.status}`}>
-                        {inv.status}
-                      </span>
-                    </div>
-                    <div>₹{Number(inv.total || 0).toFixed(2)}</div>
-                    <div className="table-actions">
-                      <button
-                        className="table-btn edit-btn"
-                        type="button"
-                        onClick={() => handleEditInvoice(inv)}
-                      >
-                        Edit
-                      </button>
-
-                      <button
-                        className="table-btn paid-btn"
-                        type="button"
-                        onClick={() => handleMarkPaid(inv)}
-                      >
-                        Paid
-                      </button>
-
-                      <button
-                        className="table-btn delete-btn"
-                        type="button"
-                        onClick={() => handleDeleteInvoice(inv._id)}
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="invoice-side">
-          <div className="side-card action-card">
-            <button
-              className="primary-btn full"
-              type="button"
-              onClick={handleCreateOrUpdateInvoice}
-            >
-              {invoiceId ? "Update Invoice" : "Save Draft"}
-            </button>
-
-            <button
-              className="outline-btn full"
-              type="button"
-              onClick={() => setShowPreview(true)}
-            >
-              Preview
-            </button>
-
-            <button
-              className="outline-btn full"
-              type="button"
-              onClick={handleDownloadPDF}
-            >
-              Download PDF
-            </button>
-
-            <button
-              className="outline-btn full"
-              type="button"
-              onClick={resetForm}
-            >
-              Clear Form
-            </button>
-
-            <button
-              className="dark-btn full"
-              type="button"
-              onClick={handleSendInvoice}
-            >
-              Send Invoice
-            </button>
-          </div>
-
-          <div className="side-card">
-            <h3>Invoice Settings</h3>
-
-            <div className="field-group">
-              <label>Currency</label>
-              <select
-                value={currency}
-                onChange={(e) => setCurrency(e.target.value)}
-              >
-                <option value="INR">INR</option>
-                <option value="USD">USD</option>
-                <option value="EUR">EUR</option>
-              </select>
-            </div>
-
-            <div className="field-group">
-              <label>Tax Rate</label>
+            <div className="search-inline-wrap">
+              <Search size={14} />
               <input
-                type="number"
-                value={taxRate}
-                onChange={(e) => setTaxRate(Number(e.target.value))}
+                type="search"
+                placeholder="Search invoice # or client…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
               />
             </div>
           </div>
 
-          <div className="side-card preview-card">
-            <p className="mini-label">Preview</p>
-            <h4>{invoiceNumber}</h4>
-            <p>{selectedClientData?.companyName || "Select client"}</p>
-            <p>Due: {dueDate}</p>
-            <div className="mini-total">{formatCurrency(total)}</div>
-          </div>
+          {loading ? (
+            <div className="empty-state">
+              <p>Loading invoices…</p>
+            </div>
+          ) : filteredInvoices.length === 0 ? (
+            <EmptyState
+              icon={FileText}
+              title={
+                searchQuery || statusFilter !== "all"
+                  ? "No invoices match your filters"
+                  : "No invoices created yet"
+              }
+              description={
+                searchQuery || statusFilter !== "all"
+                  ? "Try resetting your search or status filter."
+                  : "Build your first invoice with live preview and A4 PDF export."
+              }
+              action={
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={startNewInvoice}
+                >
+                  <Plus size={16} />
+                  <span>Create Invoice</span>
+                </button>
+              }
+            />
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Invoice #</th>
+                    <th>Client</th>
+                    <th>Issue Date</th>
+                    <th>Due Date</th>
+                    <th>Status</th>
+                    <th className="td-num">Total</th>
+                    <th className="td-num">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredInvoices.map((inv) => {
+                    const effective = getEffectiveInvoiceStatus(inv);
+                    return (
+                      <tr key={inv.id}>
+                        <td className="td-primary">{inv.invoice_number}</td>
+                        <td>
+                          <span className="td-primary">
+                            {inv.client_snapshot?.companyName || "Client"}
+                          </span>
+                          {inv.client_snapshot?.email && (
+                            <span className="td-sub">
+                              {inv.client_snapshot.email}
+                            </span>
+                          )}
+                        </td>
+                        <td>{formatDateDisplay(inv.invoice_date)}</td>
+                        <td>{formatDateDisplay(inv.due_date)}</td>
+                        <td>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            <StatusBadge status={effective} />
+                            <select
+                              aria-label={`Change status for ${inv.invoice_number}`}
+                              className="status-select-inline"
+                              value={inv.status}
+                              onChange={(e) =>
+                                handleInlineStatusChange(inv, e.target.value)
+                              }
+                            >
+                              <option value="draft">Draft</option>
+                              <option value="sent">Pending</option>
+                              <option value="paid">Paid</option>
+                              <option value="overdue">Overdue</option>
+                            </select>
+                          </div>
+                        </td>
+                        <td className="td-num td-primary">
+                          {formatCurrency(inv.total, inv.currency)}
+                        </td>
+                        <td>
+                          <div className="table-actions-row">
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Preview"
+                              aria-label={`Preview ${inv.invoice_number}`}
+                              onClick={() => setModalInvoice(inv)}
+                            >
+                              <Eye size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Download PDF"
+                              aria-label={`Download ${inv.invoice_number} PDF`}
+                              onClick={() => handleDownloadRowPdf(inv)}
+                              disabled={exportingPdf}
+                            >
+                              <Download size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Duplicate"
+                              aria-label={`Duplicate ${inv.invoice_number}`}
+                              onClick={() => handleDuplicate(inv)}
+                            >
+                              <Copy size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Edit"
+                              aria-label={`Edit ${inv.invoice_number}`}
+                              onClick={() => loadInvoiceIntoBuilder(inv)}
+                            >
+                              <Pencil size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-danger"
+                              title="Delete"
+                              aria-label={`Delete ${inv.invoice_number}`}
+                              onClick={() => setDeleteTarget(inv)}
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
-      </div>
+      ) : (
+        <div className="builder-workspace">
+          <div className="builder-form-col no-print">
+            {/* Invoice Metadata */}
+            <section className="builder-section">
+              <div className="builder-section-head">
+                <h3>Invoice Details</h3>
+                <StatusBadge status={status} />
+              </div>
 
-      <div className="pdf-hidden-template">
-        <div id="invoice-pdf-template">{renderInvoiceTemplate()}</div>
-      </div>
+              <div className="form-grid-3" style={{ marginBottom: "12px" }}>
+                <div className="form-field">
+                  <label htmlFor="inv-num">Invoice Number</label>
+                  <input
+                    id="inv-num"
+                    type="text"
+                    value={invoiceNumber}
+                    onChange={(e) => setInvoiceNumber(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="inv-date">Issue Date</label>
+                  <input
+                    id="inv-date"
+                    type="date"
+                    value={invoiceDate}
+                    onChange={(e) => setInvoiceDate(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="inv-due">Due Date</label>
+                  <input
+                    id="inv-due"
+                    type="date"
+                    value={dueDate}
+                    onChange={(e) => setDueDate(e.target.value)}
+                  />
+                </div>
+              </div>
 
-      {showPreview && (
-        <div className="preview-modal">
-          <div className="preview-content preview-content-large">
-            <div className="preview-inside-modal">{renderInvoiceTemplate()}</div>
+              <div className="form-grid-2">
+                <div className="form-field">
+                  <label htmlFor="inv-currency">Currency</label>
+                  <select
+                    id="inv-currency"
+                    value={currency}
+                    onChange={(e) => setCurrency(e.target.value)}
+                  >
+                    {CURRENCIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label htmlFor="inv-status">Status</label>
+                  <select
+                    id="inv-status"
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value)}
+                  >
+                    <option value="draft">Draft</option>
+                    <option value="sent">Pending (Sent)</option>
+                    <option value="paid">Paid</option>
+                    <option value="overdue">Overdue</option>
+                  </select>
+                </div>
+              </div>
+            </section>
 
-            <div className="preview-modal-actions">
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={() => setShowPreview(false)}
-              >
-                Close
-              </button>
+            {/* From (Business) & Bill To (Client) */}
+            <section className="builder-section">
+              <div className="builder-section-head">
+                <h3>From (Your Business)</h3>
+              </div>
+
+              <div className="form-grid-2">
+                <div className="form-field">
+                  <label htmlFor="sender-name">Business Name</label>
+                  <input
+                    id="sender-name"
+                    type="text"
+                    placeholder="Your Studio / Company"
+                    value={sender.businessName}
+                    onChange={(e) =>
+                      setSender({ ...sender, businessName: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="sender-email">Business Email</label>
+                  <input
+                    id="sender-email"
+                    type="email"
+                    placeholder="billing@company.com"
+                    value={sender.email}
+                    onChange={(e) =>
+                      setSender({ ...sender, email: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="sender-phone">Phone</label>
+                  <input
+                    id="sender-phone"
+                    type="text"
+                    value={sender.phone}
+                    onChange={(e) =>
+                      setSender({ ...sender, phone: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="sender-tax">Tax ID / GSTIN</label>
+                  <input
+                    id="sender-tax"
+                    type="text"
+                    value={sender.taxId}
+                    onChange={(e) =>
+                      setSender({ ...sender, taxId: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+              <div className="form-field" style={{ marginTop: "12px" }}>
+                <label htmlFor="sender-address">Business Address</label>
+                <input
+                  id="sender-address"
+                  type="text"
+                  placeholder="Address, City, Country"
+                  value={sender.address}
+                  onChange={(e) =>
+                    setSender({ ...sender, address: e.target.value })
+                  }
+                />
+              </div>
+            </section>
+
+            <section className="builder-section">
+              <div className="builder-section-head">
+                <h3>Bill To (Client)</h3>
+                {!selectedClientId && clientSnapshot.companyName && (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={handleSaveManualClient}
+                  >
+                    Save Client
+                  </button>
+                )}
+              </div>
+
+              <div className="form-field" style={{ marginBottom: "12px" }}>
+                <label htmlFor="inv-client-select">Saved Client</label>
+                <select
+                  id="inv-client-select"
+                  value={selectedClientId}
+                  onChange={(e) => handleSelectSavedClient(e.target.value)}
+                >
+                  <option value="">-- Enter manually or choose saved client --</option>
+                  {clients.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.company_name} ({c.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="form-grid-2">
+                <div className="form-field">
+                  <label htmlFor="bill-company">Company / Client Name *</label>
+                  <input
+                    id="bill-company"
+                    type="text"
+                    placeholder="Client Company"
+                    value={clientSnapshot.companyName}
+                    onChange={(e) =>
+                      setClientSnapshot({
+                        ...clientSnapshot,
+                        companyName: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="bill-contact">Contact Person</label>
+                  <input
+                    id="bill-contact"
+                    type="text"
+                    placeholder="Contact name"
+                    value={clientSnapshot.contactPerson}
+                    onChange={(e) =>
+                      setClientSnapshot({
+                        ...clientSnapshot,
+                        contactPerson: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="bill-email">Client Email</label>
+                  <input
+                    id="bill-email"
+                    type="email"
+                    placeholder="client@company.com"
+                    value={clientSnapshot.email}
+                    onChange={(e) =>
+                      setClientSnapshot({
+                        ...clientSnapshot,
+                        email: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="bill-address">Client Address</label>
+                  <input
+                    id="bill-address"
+                    type="text"
+                    placeholder="Street, City"
+                    value={clientSnapshot.addressLine1}
+                    onChange={(e) =>
+                      setClientSnapshot({
+                        ...clientSnapshot,
+                        addressLine1: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </section>
+
+            {/* Line Items */}
+            <section className="builder-section">
+              <div className="builder-section-head">
+                <h3>Line Items</h3>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={addItem}
+                >
+                  <Plus size={14} />
+                  <span>Add Item</span>
+                </button>
+              </div>
+
+              <div className="line-items-list">
+                <div className="line-items-header">
+                  <span>Description</span>
+                  <span>Qty</span>
+                  <span>Unit Price</span>
+                  <span style={{ textAlign: "right" }}>Amount</span>
+                  <span />
+                </div>
+
+                {items.map((item, idx) => {
+                  const lineTotal = calculateLineAmount(item.quantity, item.rate);
+                  return (
+                    <div className="line-item-row" key={idx}>
+                      <input
+                        type="text"
+                        className="input-control"
+                        placeholder="Service or product description"
+                        value={item.description}
+                        onChange={(e) =>
+                          handleItemChange(idx, "description", e.target.value)
+                        }
+                      />
+                      <input
+                        type="number"
+                        className="input-control"
+                        min="0"
+                        step="1"
+                        aria-label="Quantity"
+                        value={item.quantity}
+                        onChange={(e) =>
+                          handleItemChange(idx, "quantity", e.target.value)
+                        }
+                      />
+                      <input
+                        type="number"
+                        className="input-control"
+                        min="0"
+                        step="0.01"
+                        aria-label="Unit Price"
+                        value={item.rate}
+                        onChange={(e) =>
+                          handleItemChange(idx, "rate", e.target.value)
+                        }
+                      />
+                      <div className="line-amount-readonly">
+                        {formatCurrency(lineTotal, currency)}
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-danger"
+                        onClick={() => removeItem(idx)}
+                        aria-label="Remove line item"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Discounts, Taxes, Notes, Payment Instructions */}
+            <section className="builder-section">
+              <div className="summary-grid-editor">
+                <div className="auth-form">
+                  <div className="form-field">
+                    <label>Discount</label>
+                    <div className="discount-input-group">
+                      <select
+                        aria-label="Discount type"
+                        value={discountType}
+                        onChange={(e) => setDiscountType(e.target.value)}
+                      >
+                        <option value="percentage">%</option>
+                        <option value="fixed">{currency}</option>
+                      </select>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        aria-label="Discount value"
+                        value={discountValue}
+                        onChange={(e) =>
+                          setDiscountValue(
+                            e.target.value === ""
+                              ? 0
+                              : Math.max(0, Number(e.target.value))
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="inv-tax-rate">Tax Rate (%)</label>
+                    <input
+                      id="inv-tax-rate"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.01"
+                      value={taxRate}
+                      onChange={(e) =>
+                        setTaxRate(
+                          e.target.value === ""
+                            ? 0
+                            : Math.min(100, Math.max(0, Number(e.target.value)))
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="totals-calc-card">
+                  <div className="totals-calc-row">
+                    <span>Subtotal</span>
+                    <strong>{formatCurrency(totals.subtotal, currency)}</strong>
+                  </div>
+                  <div className="totals-calc-row">
+                    <span>Discount</span>
+                    <strong>
+                      −{formatCurrency(totals.discountAmount, currency)}
+                    </strong>
+                  </div>
+                  <div className="totals-calc-row">
+                    <span>Tax ({taxRate}%)</span>
+                    <strong>{formatCurrency(totals.taxAmount, currency)}</strong>
+                  </div>
+                  <div className="totals-calc-row totals-calc-grand">
+                    <span>Grand Total</span>
+                    <strong>{formatCurrency(totals.total, currency)}</strong>
+                  </div>
+                </div>
+              </div>
+
+              <div className="form-grid-2" style={{ marginTop: "16px" }}>
+                <div className="form-field">
+                  <label htmlFor="inv-payment">Payment Instructions</label>
+                  <textarea
+                    id="inv-payment"
+                    rows="3"
+                    placeholder="Bank account, UPI ID, or payment link…"
+                    value={paymentInstructions}
+                    onChange={(e) => setPaymentInstructions(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="inv-notes">Notes &amp; Terms</label>
+                  <textarea
+                    id="inv-notes"
+                    rows="3"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="page-header-actions" style={{ marginTop: "16px" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => handleSaveInvoice()}
+                  disabled={saving}
+                >
+                  <Save size={15} />
+                  <span>
+                    {saving
+                      ? "Saving…"
+                      : editingId
+                      ? "Update Invoice"
+                      : "Save Invoice"}
+                  </span>
+                </button>
+                {status === "draft" && (
+                  <button
+                    type="button"
+                    className="btn btn-dark"
+                    onClick={() => handleSaveInvoice("sent")}
+                    disabled={saving}
+                  >
+                    Save &amp; Mark Pending
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => setViewMode("list")}
+                >
+                  Back to List
+                </button>
+              </div>
+            </section>
+          </div>
+
+          {/* Live Preview + Template Switcher Column */}
+          <div className="builder-preview-col">
+            <div className="preview-toolbar no-print">
+              <div className="template-pills" role="group" aria-label="Invoice templates">
+                {INVOICE_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={`template-pill ${
+                      template === tpl.id ? "is-active" : ""
+                    }`}
+                    onClick={() => setTemplate(tpl.id)}
+                  >
+                    {tpl.name}
+                  </button>
+                ))}
+              </div>
+
+              <div className="preview-actions-bar">
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={handlePrint}
+                >
+                  <Printer size={14} />
+                  <span>Print</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleDownloadBuilderPdf}
+                  disabled={exportingPdf}
+                >
+                  <Download size={14} />
+                  <span>{exportingPdf ? "Exporting…" : "Download PDF"}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="preview-stage" ref={builderPreviewRef}>
+              <InvoicePreview invoice={liveInvoiceData} />
             </div>
           </div>
         </div>
       )}
+
+      {/* Modal Preview for Table Rows */}
+      {modalInvoice && (
+        <div
+          className="modal-backdrop no-print"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setModalInvoice(null)}
+        >
+          <div
+            className="modal-card modal-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h3>Preview — {modalInvoice.invoice_number}</h3>
+              <div className="page-header-actions">
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => handleDownloadRowPdf(modalInvoice)}
+                  disabled={exportingPdf}
+                >
+                  <Download size={14} />
+                  <span>Download PDF</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    const target = modalInvoice;
+                    setModalInvoice(null);
+                    loadInvoiceIntoBuilder(target);
+                  }}
+                >
+                  <Pencil size={14} />
+                  <span>Edit</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setModalInvoice(null)}
+                  aria-label="Close preview"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            <div className="preview-stage">
+              <InvoicePreview invoice={toPreviewPayload(modalInvoice)} />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Offscreen A4 container for direct table-row PDF export */}
+      {pdfRenderInvoice && (
+        <div className="pdf-offscreen-host" ref={offscreenPdfRef} aria-hidden="true">
+          <InvoicePreview invoice={pdfRenderInvoice} />
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Delete invoice?"
+        description={`Are you sure you want to permanently delete invoice ${
+          deleteTarget?.invoice_number || ""
+        }? This action cannot be undone.`}
+        confirmLabel="Delete Invoice"
+        loading={deleting}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </Layout>
   );
 }
+
 export default Invoices;
